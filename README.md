@@ -28,18 +28,16 @@ See [License.txt](License.txt) for more information.
 
 ## Prerequisites
 
-* Visual Studio 2022
-* Paint.NET 5.0 or later
+* Visual Studio 2026
+* Paint.NET 5.2 or later
+* [VCPkg](https://github.com/microsoft/vcpkg) with the Visual Studio integration
 
 ## Building the plugin
 
 * Open the solution
-* Change the PaintDotNet references in the AvifFileType project to match your Paint.NET install location
 * Update the post build events to copy the build output to the Paint.NET FileTypes folder
 * Build the solution
 
 ## 3rd Party Code
-
-This project uses the following libraries. (the required header and library files are located in the `3rd-party` sub-folders).
 
 * [aom](https://aomedia.googlesource.com/aom/)

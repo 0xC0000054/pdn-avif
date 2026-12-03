@@ -1,0 +1,7 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "dependencies": [
+    "aom"
+  ],
+  "builtin-baseline": "dee3416740c7908d8c9ae08ed3fe1ed179f91381"
+}

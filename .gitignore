@@ -299,7 +299,4 @@ __pycache__/
 *.diagsession
 FodyWeavers.xsd
 
-vendor/
-
-# Include the compiled lib files
-!/src/deps/libs/**/
+**/vcpkg_installed/

@@ -63,7 +63,7 @@ namespace AvifFileType
             using IBitmap<TPixel> imageSource = image.Image.Cast<TPixel>();
             IFileTypeDocument<TPixel> doc = factory.CreateDocument<TPixel>(image.Size);
 
-            AddAvifMetadataToDocument(doc, reader, image, imagingFactory);
+            AddAvifMetadataToDocument(doc, reader);
 
             using IFileTypeBitmapLayer<TPixel> layer = doc.CreateBitmapLayer();
             using IFileTypeBitmapSink<TPixel> layerBitmapSink = layer.GetBitmap();
@@ -187,9 +187,7 @@ namespace AvifFileType
         }
 
         private static void AddAvifMetadataToDocument(IFileTypeDocument doc,
-                                                      AvifReader reader,
-                                                      AvifReaderImage image,
-                                                      IImagingFactory imagingFactory)
+                                                      AvifReader reader)
         {
             AvifItemData? exif = reader.GetExifData();
 

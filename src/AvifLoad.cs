@@ -12,82 +12,181 @@
 
 using AvifFileType.AvifContainer;
 using AvifFileType.Exif;
-using PaintDotNet;
-using PaintDotNet.Direct2D1;
-using PaintDotNet.Direct2D1.Effects;
-using PaintDotNet.Dxgi;
+using PaintDotNet.FileTypes;
 using PaintDotNet.Imaging;
-using PaintDotNet.Rendering;
 using System;
-using System.Collections.Generic;
 using System.IO;
 
 namespace AvifFileType
 {
     internal static class AvifLoad
     {
-        public static Document Load(Stream input)
+        public static IFileTypeDocument Load(IFileTypeDocumentFactory factory, Stream input, IImagingFactory imagingFactory)
         {
-            Document? doc = null;
+            using AvifReader reader = new AvifReader(input, leaveOpen: true, imagingFactory);
+            using AvifReaderImage image = reader.Decode();
 
-            using (IImagingFactory imagingFactory = ImagingFactory.CreateRef())
-            using (AvifReader reader = new AvifReader(input, leaveOpen: true, imagingFactory))
+            // Dispatch from pixel format enum to the pixel format's Color struct type
+            PixelFormat pixelFormat = image.WICPixelFormat;
+
+            if (pixelFormat == PixelFormats.Bgra32)
             {
-                using (AvifReaderImage image = reader.Decode())
+                return image.IsPremultipliedAlpha
+                    ? Load<ColorPbgra32>(factory, reader, image, imagingFactory)
+                    : Load<ColorBgra32>(factory, reader, image, imagingFactory);
+            }
+            else if (pixelFormat == PixelFormats.Rgba64)
+            {
+                return image.IsPremultipliedAlpha
+                    ? Load<ColorPrgba64>(factory, reader, image, imagingFactory)
+                    : Load<ColorRgba64>(factory, reader, image, imagingFactory);
+            }
+            else if (pixelFormat == PixelFormats.Rgba128Float)
+            {
+                return image.IsPremultipliedAlpha
+                    ? Load<ColorPrgba128Float>(factory, reader, image, imagingFactory)
+                    : Load<ColorRgba128Float>(factory, reader, image, imagingFactory);
+            }
+            else
+            {
+                ExceptionUtil.UnsupportedPixelFormat(pixelFormat);
+                return null!; // Unreachable
+            }
+        }
+
+        private static IFileTypeDocument Load<TPixel>(IFileTypeDocumentFactory factory,
+                                                      AvifReader reader,
+                                                      AvifReaderImage image,
+                                                      IImagingFactory imagingFactory)
+                                                      where TPixel : unmanaged, INaturalPixelInfo
+        {
+            using IBitmap<TPixel> imageSource = image.Image.Cast<TPixel>();
+            IFileTypeDocument<TPixel> doc = factory.CreateDocument<TPixel>(image.Size);
+
+            AddAvifMetadataToDocument(doc, reader, image, imagingFactory);
+
+            using IFileTypeBitmapLayer<TPixel> layer = doc.CreateBitmapLayer();
+            using IFileTypeBitmapSink<TPixel> layerBitmapSink = layer.GetBitmap();
+
+            PixelFormatNumericRepresentation formatRepresentation = default(TPixel).NumericRepresentation;
+            CicpColorSpace cicp = image.CICPColor;
+
+            IColorContext? colorContext = null;
+            IBitmapSource<TPixel> layerSource;
+
+            if (formatRepresentation == PixelFormatNumericRepresentation.Float)
+            {
+                // Floating-point formats are HDR and should use linear gamma
+                if (image.HDRFormat != HDRFormat.PQ && image.HDRFormat != HDRFormat.HLG)
                 {
-                    doc = new Document(image.Size);
+                    throw new FormatException($"Unsupported HDR format for PixelFormat.{default(TPixel).PixelFormat.GetName()}: {image.HDRFormat}.");
+                }
 
-                    BitmapLayer? layer = null;
-                    bool disposeLayer = true;
+                // If an HDR image has an ICC profile, it is an error and should just be ignored/discarded
 
-                    try
+                bool setHdrMetadata;
+
+                if (cicp.CanCreateColorContext)
+                {
+                    // Prefer to use a color context crafted directly from CICP
+                    IColorContext sourceColorContext = imagingFactory.CreateColorContext(cicp);
+                    colorContext = imagingFactory.CreateLinearizedColorContextOrScRgb(sourceColorContext);
+                    layerSource = imageSource.CreateColorTransformer(sourceColorContext, colorContext);
+                    setHdrMetadata = true;
+                }
+                else if (cicp.CanColorTransformFrom)
+                {
+                    // Transform to the linearized version of the color space that PDN recommends
+                    IColorContext sourceColorContext = imagingFactory.CreateColorContext(cicp.RecommendedColorSpace);
+                    colorContext = imagingFactory.CreateLinearizedColorContextOrScRgb(sourceColorContext);
+                    layerSource = imageSource.CreateColorTransformer(cicp, colorContext);
+                    setHdrMetadata = true;
+                }
+                else
+                {
+                    // As a last resort, use sRGB and skip the color transform
+                    // This will almost certainly look wrong, but the alternative is to throw an exception and refuse to load the image
+                    colorContext = imagingFactory.CreateColorContext(KnownColorSpace.Srgb);
+                    layerSource = imageSource;
+                    setHdrMetadata = false;
+                }
+
+                if (setHdrMetadata)
+                {
+                    ContentLightLevelInformationBox? clliBox = reader.GetContentLightLevelInformationBox();
+                    MasteringDisplayColourVolumeBox? mdcvBox = reader.GetMasteringDisplayColourVolumeBox();
+
+                    float maxCLL = clliBox?.MaxContentLightLevel ?? 0;
+                    float masteringMaxNits = (float)(mdcvBox?.MaxDisplayMasteringNits ?? 0);
+                    float? contentMaxLuminanceNits =
+                        maxCLL > 0 ? maxCLL :
+                        masteringMaxNits > 0 ? masteringMaxNits :
+                        (cicp.TransferCharacteristics == CicpTransferCharacteristics.AribStdB67Hlg) ? 1000 // HLG should always use 1000 instead of allowing PDN to auto-measure
+                        : null;
+
+                    using (IFileTypeHdrMetadataTransaction hdrTx = doc.Metadata.Hdr.CreateTransaction())
                     {
-                        layer = Layer.CreateBackgroundLayer(image.Size);
-
-                        PixelFormat pixelFormat = image.WICPixelFormat;
-
-                        if (pixelFormat == PixelFormats.Bgra32)
-                        {
-                            SetOutputLayerDataBgra32(image, layer.Surface);
-                        }
-                        else if (pixelFormat == PixelFormats.Rgba64)
-                        {
-                            SetOutputLayerDataRgba64(image, layer.Surface);
-                        }
-                        else if (pixelFormat == PixelFormats.Rgba128Float)
-                        {
-                            switch (image.HDRFormat)
-                            {
-                                case HDRFormat.PQ:
-                                    SetOutputLayerDataRgba128PQ(doc, image, layer.Surface, imagingFactory);
-                                    break;
-                                default:
-                                    throw new FormatException($"Unsupported HDR format: {image.HDRFormat}.");
-                            }
-                        }
-                        else
-                        {
-                            ExceptionUtil.UnsupportedPixelFormat(pixelFormat);
-                        }
-
-                        doc.Layers.Add(layer);
-                        AddAvifMetadataToDocument(doc, reader, image, imagingFactory);
-                        disposeLayer = false;
-                    }
-                    finally
-                    {
-                        if (disposeLayer)
-                        {
-                            layer?.Dispose();
-                        }
+                        hdrTx.IsHdrDocument = true;
+                        hdrTx.ContentMaxLuminanceNits = contentMaxLuminanceNits;
                     }
                 }
             }
+            else if (formatRepresentation == PixelFormatNumericRepresentation.UnsignedInteger)
+            {
+                // Integer pixel formats are SDR and generally shouldn't use linear gamma
+                if (image.HDRFormat != HDRFormat.None)
+                {
+                    throw new FormatException($"Unsupported HDR format for PixelFormat.{default(TPixel).PixelFormat.GetName()}: {image.HDRFormat}.");
+                }
+
+                ReadOnlyMemory<byte> iccProfile = reader.GetICCProfile();
+                if (!iccProfile.IsEmpty && IccProfileIsRgb(iccProfile.Span))
+                {
+                    // For SDR, the ICC profile takes precedence over CICP after libaom has used CICP for decoding to RGB
+                    // https://github.com/AOMediaCodec/av1-avif/issues/84#issuecomment-626480194
+                    colorContext = imagingFactory.CreateColorContext(iccProfile.Span);
+                    layerSource = imageSource;
+                }
+                else if (cicp.CanCreateColorContext)
+                {
+                    // Prefer to use a color context crafted directly from CICP
+                    colorContext = imagingFactory.CreateColorContext(cicp);
+                    layerSource = imageSource;
+                }
+                else if (cicp.CanColorTransformFrom)
+                {
+                    // Transform to the color space that PDN recommends
+                    colorContext = imagingFactory.CreateColorContext(cicp.RecommendedColorSpace);
+                    layerSource = imageSource.CreateColorTransformer(cicp, colorContext);
+                }
+                else
+                {
+                    // As a last resort, use sRGB and skip the color transform
+                    colorContext = imagingFactory.CreateColorContext(KnownColorSpace.Srgb);
+                    layerSource = imageSource;
+                }
+            }
+            else
+            {
+                // Fixed-point, signed integer, and indexed are not supported
+                throw new FormatException($"PixelFormat.{default(TPixel).PixelFormat.GetName()} is unsupported because of its numeric representation: {formatRepresentation}");
+            }
+
+            layerBitmapSink.WriteSource(layerSource);
+            doc.Layers.Add(layer);
+            doc.SetColorContext(colorContext);
 
             return doc;
+
+            static bool IccProfileIsRgb(ReadOnlySpan<byte> iccProfile)
+            {
+                ICCProfile.ProfileHeader header = new ICCProfile.ProfileHeader(iccProfile);
+
+                return header.ColorSpace == ICCProfile.ProfileColorSpace.Rgb;
+            }
         }
 
-        private static void AddAvifMetadataToDocument(Document doc,
+        private static void AddAvifMetadataToDocument(IFileTypeDocument doc,
                                                       AvifReader reader,
                                                       AvifReaderImage image,
                                                       IImagingFactory imagingFactory)
@@ -102,17 +201,17 @@ namespace AvifFileType
 
                     if (exifValues != null)
                     {
+                        // ICC profile will be added via SetColorContext
                         exifValues.Remove(ExifPropertyKeys.Image.InterColorProfile.Path);
+
                         // The HEIF specification states that the EXIF orientation tag is only
                         // informational and should not be used to rotate the image.
                         // See https://github.com/strukturag/libheif/issues/227#issuecomment-642165942
                         exifValues.Remove(ExifPropertyKeys.Image.Orientation.Path);
 
-                        foreach (KeyValuePair<ExifPropertyPath, ExifValue> item in exifValues)
+                        using (IFileTypeExifMetadataTransaction exifTx = doc.Metadata.Exif.CreateTransaction())
                         {
-                            ExifPropertyPath path = item.Key;
-
-                            doc.Metadata.AddExifPropertyItem(path.Section, path.TagID, item.Value);
+                            exifTx.SetItems(exifValues);
                         }
                     }
                 }
@@ -126,19 +225,8 @@ namespace AvifFileType
 
             if (imageGridMetadata != null)
             {
-                string serializedValue = imageGridMetadata.SerializeToString();
-
-                if (serializedValue != null)
-                {
-                    doc.Metadata.SetUserValue(AvifMetadataNames.ImageGridName, serializedValue);
-                }
-            }
-
-            IColorContext? colorContext = GetColorContext(reader, image, imagingFactory);
-
-            if (colorContext != null)
-            {
-                doc.SetColorContext(colorContext);
+                using IFileTypeCustomMetadataTransaction customTx = doc.Metadata.Custom.CreateTransaction();
+                imageGridMetadata.SerializeToPropertyBag(customTx);
             }
 
             AvifItemData? xmp = reader.GetXmpData();
@@ -150,140 +238,14 @@ namespace AvifFileType
                     using (Stream stream = xmp.GetStream())
                     {
                         XmpPacket? xmpPacket = XmpPacket.TryParse(stream);
-                        if (xmpPacket != null)
-                        {
-                            doc.Metadata.SetXmpPacket(xmpPacket);
-                        }
+                        using IFileTypeXmpMetadataTransaction xmpTx = doc.Metadata.Xmp.CreateTransaction();
+                        xmpTx.XmpPacket = xmpPacket;
                     }
                 }
                 finally
                 {
                     xmp.Dispose();
                 }
-            }
-        }
-
-        private static IColorContext? GetColorContext(AvifReader reader,
-                                                      AvifReaderImage image,
-                                                      IImagingFactory imagingFactory)
-        {
-            try
-            {
-                // HDR images will set their own color context as part of the conversion
-                // to Bgra32.
-                if (image.HDRFormat == HDRFormat.None)
-                {
-                    ReadOnlyMemory<byte> iccProfileBytes = reader.GetICCProfile();
-
-                    if (iccProfileBytes.Length > 0)
-                    {
-                        if (IccProfileIsRgb(iccProfileBytes.Span))
-                        {
-                            return imagingFactory.CreateColorContext(iccProfileBytes.Span);
-                        }
-                    }
-                    else
-                    {
-                        return ColorContextUtil.CreateFromCICPColorInfo(image.CICPColor, imagingFactory);
-                    }
-                }
-            }
-            catch (Exception)
-            {
-                // Do nothing
-            }
-
-            return null;
-
-            static bool IccProfileIsRgb(ReadOnlySpan<byte> iccProfile)
-            {
-                ICCProfile.ProfileHeader header = new ICCProfile.ProfileHeader(iccProfile);
-
-                return header.ColorSpace == ICCProfile.ProfileColorSpace.Rgb;
-            }
-        }
-
-        private static void SetOutputLayerDataBgra32(AvifReaderImage image, Surface output)
-        {
-            using (IBitmapLock bitmapLock = image.Image.Lock(BitmapLockOptions.Read))
-            {
-                RegionPtr<ColorBgra32> region = bitmapLock.AsRegionPtr<ColorBgra32>();
-
-                region.CopyTo(output.AsRegionPtr().Cast<ColorBgra32>());
-            }
-
-            if (image.IsPremultipliedAlpha)
-            {
-                output.ConvertFromPremultipliedAlpha();
-            }
-        }
-
-        private static void SetOutputLayerDataRgba64(AvifReaderImage image, Surface output)
-        {
-            if (image.IsPremultipliedAlpha)
-            {
-                using (IBitmap asPrgba64 = image.Image.Cast<ColorPrgba64>())
-                using (IBitmapSource<ColorBgra32> converted = asPrgba64.CreateFormatConverter<ColorBgra32>())
-                {
-                    converted.CopyPixels(output.AsRegionPtr().Cast<ColorBgra32>());
-                }
-            }
-            else
-            {
-                using (IBitmapSource<ColorBgra32> converted = image.Image.CreateFormatConverter<ColorBgra32>())
-                {
-                    converted.CopyPixels(output.AsRegionPtr().Cast<ColorBgra32>());
-                }
-            }
-        }
-
-        private static void SetOutputLayerDataRgba128PQ(
-            Document document,
-            AvifReaderImage image,
-            Surface output,
-            IImagingFactory imagingFactory)
-        {
-            using (IColorContext dp3ColorContext = imagingFactory.CreateColorContext(KnownColorSpace.DisplayP3))
-            using (IDirect2DFactory d2dFactory = Direct2DFactory.Create())
-            {
-                // Our premultiplied image uses ColorRgba128, casting it to ColorPrgba128Float makes Direct2D treat the image as premultiplied.
-                using (IBitmap bitmap = image.IsPremultipliedAlpha ? image.Image.Cast<ColorPrgba128Float>() : image.Image.CreateRef())
-                using (IBitmapSource<ColorPbgra32> dp3Image = PQToColorContext(bitmap,
-                                                                               imagingFactory,
-                                                                               d2dFactory,
-                                                                               dp3ColorContext))
-                {
-                    dp3Image.CopyPixels(output.AsRegionPtr().Cast<ColorPbgra32>());
-                }
-
-                document.SetColorContext(dp3ColorContext);
-            }
-
-            static IBitmapSource<ColorPbgra32> PQToColorContext(
-                IBitmap bitmap,
-                IImagingFactory imagingFactory,
-                IDirect2DFactory d2dFactory,
-                IColorContext colorContext)
-            {
-                return d2dFactory.CreateBitmapSourceFromImage<ColorPbgra32>(
-                    bitmap.Size,
-                    DevicePixelFormats.Prgba128Float,
-                    delegate (IDeviceContext dc)
-                    {
-                        dc.EffectBufferPrecision = BufferPrecision.Float32;
-                        using IDeviceImage srcImage = dc.CreateImageFromBitmap(bitmap, null, BitmapImageOptions.UseStraightAlpha | BitmapImageOptions.DisableColorSpaceConversion);
-                        using IDeviceColorContext srcColorContext = dc.CreateColorContext(DxgiColorSpace.RgbFullGamma2084NoneP2020);
-                        using IDeviceColorContext dstColorContext = dc.CreateColorContext(colorContext);
-
-                        ColorManagementEffect colorMgmtEffect = new ColorManagementEffect(
-                            dc,
-                            srcImage,
-                            srcColorContext,
-                            dstColorContext,
-                            ColorManagementAlphaMode.Straight);
-
-                        return colorMgmtEffect;
-                    });
             }
         }
     }
